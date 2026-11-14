@@ -1,0 +1,9 @@
+{
+  "repository": "Qwen/Qwen2.5-Coder-0.5B-Instruct",
+  "revision": "ea3f2471cf1b1f0db85067f1ef93848e38e88c25",
+  "parameters": 494032768,
+  "dtype": "float32",
+  "quantization": "dynamic_int8_fbgemm",
+  "cpu_threads": 4,
+  "max_new_tokens": 256
+}

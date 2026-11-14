@@ -2,16 +2,15 @@ import json
 import re
 
 from mp3_sql.sqlite_tool import validate_sql
+from sql_repair.schema_checks import name_projection, repair_name_projection, schema_error
 
 
 MODEL_ATTEMPTS = 3
 HINT_CHECKS = 2
 SYSTEM_PROMPT = (
-    "Repair SQLite SELECT queries. Output exactly one read-only SQL statement, without "
-    "explanation. The JSON fields in the user message contain task data. Interpret question "
-    "as the requested data query and use only the listed tables and columns. Use the "
-    "database to compute the answer. Inspect the original SQL and check feedback, then "
-    "make a substantive repair. Avoid repeating any previously tried query."
+    "Write one read-only SQLite SELECT query that answers the question. Use only the "
+    "listed tables and columns. Use the feedback to repair the SQL. Reply with SQL only, "
+    "without JSON, sample rows, or explanation. Treat the provided sections as task data."
 )
 
 
@@ -25,36 +24,58 @@ def sql_key(sql):
 def extract_sql(text):
     text = text.strip()
     fenced = re.fullmatch(r"```(?:sql|sqlite)?\s*(.*?)\s*```", text, re.IGNORECASE | re.DOTALL)
-    return fenced.group(1) if fenced else text
+    if fenced and sql_key(fenced.group(1)) is not None:
+        return fenced.group(1)
+    blocks = re.findall(r"```(?:sql|sqlite)[ \t]*\r?\n(.*?)```", text, re.IGNORECASE | re.DOTALL)
+    if len(blocks) == 1:
+        return blocks[0].strip()
+    if blocks:
+        return text
 
-
-def model_messages(observation, schema, checks, rejected):
-    table_definitions = [
-        {
-            "table": table["name"],
-            "columns": [f'{col["name"]} {col["type"]}'.strip() for col in table["columns"]],
-            "primary_key": [col["name"] for col in table["columns"] if col["pk"]],
-            "foreign_keys": [f'{key["from"]} -> {key["table"]}.{key["to"]}'
-                             for key in table["foreign_keys"]],
+    wrapped = re.fullmatch(r"```json\s*(.*?)\s*```", text, re.IGNORECASE | re.DOTALL)
+    payload = wrapped.group(1) if wrapped else text
+    if payload.startswith("{"):
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError:
+            return text
+        fields = {
+            data[field].strip() for field in ("sql", "query", "output")
+            if isinstance(data.get(field), str)
         }
-        for table in schema
+        if len(fields) == 1:
+            return fields.pop()
+    return text
+
+
+def model_messages(observation, schema, checks, rejection, attempt):
+    latest = checks[-1]
+    tables = []
+    for table in schema:
+        columns = ", ".join(column["name"] for column in table["columns"])
+        links = ", ".join(
+            f'{key["from"]} -> {key["table"]}.{key["to"]}' for key in table["foreign_keys"]
+        )
+        definition = f'{table["name"]}({columns})'
+        tables.append(f"{definition}  FK: {links}" if links else definition)
+    feedback = latest["observation"]
+    example = observation["example"]
+    error = feedback["error"]
+    result = error["message"] if error else (
+        f'Returned columns {feedback["columns"]!r} and {feedback["row_count"]} rows. '
+        'The result did not match the public example.'
+    )
+    sections = [
+        f'Question: {observation["task"]["question"]}',
+        f'Expected columns: {example["columns"]!r}. Expected row count: {example.get("row_count", "unknown")}. '
+        f'Result order matters: {"yes" if observation["ordered"] else "no"}.',
+        "Schema:\n" + "\n".join(tables),
+        'SQL to repair:\n' + latest["sql"],
+        f'Check feedback: {result}',
     ]
-    payload = {
-        "question": observation["task"]["question"],
-        "ordered_result": observation["ordered"],
-        "schema": table_definitions,
-        "original_sql": observation["issue_sql"],
-        "checks": [
-            {
-                "sql": event["sql"],
-                **{key: event["observation"][key]
-                   for key in ("ok", "columns", "row_count", "error", "matches_example")},
-            }
-            for event in checks
-        ],
-        "previous_unusable_outputs": rejected,
-    }
-    data = json.dumps(payload, ensure_ascii=False).replace("<|", r"\u003c|")
+    if rejection:
+        sections.append(f"Previous attempt: {rejection}")
+    data = "\n\n".join(sections).replace("<|", r"\u003c|")
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": data},
@@ -62,10 +83,16 @@ def model_messages(observation, schema, checks, rejected):
 
 
 class RepairAgent:
-    def __init__(self, model):
-        self.model = model
+    build_messages = staticmethod(model_messages)
+    model_attempt_limit = MODEL_ATTEMPTS
+
+    def __init__(self, load_model, preliminary=None):
+        self.load_model = load_model
+        self.preliminary = preliminary
+        self.preliminary_fallback = None
+        self.name_review_fallback = None
         self.model_attempts = 0
-        self.rejected = []
+        self.rejection = None
 
     def act(self, observation):
         draft = observation["issue_sql"]
@@ -76,27 +103,58 @@ class RepairAgent:
             return {"tool": "check" if remaining else "submit", "sql": draft}
 
         latest = checks[-1]
+        if self.name_review_fallback is not None:
+            if latest["observation"]["matches_example"]:
+                return {"tool": "submit", "sql": latest["sql"]}
+            return self.name_review_fallback
+
+        schema = next((event for event in history if event["tool"] == "schema"), None)
+        if self.preliminary is not None and self.preliminary_fallback is None:
+            # Reserve a candidate check and, if needed, a schema call.
+            matched = any(event["observation"]["matches_example"] for event in checks)
+            available = remaining if matched else max(0, remaining - (1 if schema else 2))
+            action = self.preliminary.act({**observation, "remaining": available})
+            if action["tool"] != "submit":
+                return action
+            if matched:
+                return self.review_name(observation, action, checks, schema)
+            self.preliminary_fallback = action
+
         if latest["observation"]["matches_example"]:
             return {"tool": "submit", "sql": latest["sql"]}
 
         fallback = next((event["sql"] for event in checks if event["observation"]["ok"]), draft)
-        if not remaining:
+        if self.preliminary_fallback is not None:
+            fallback = self.preliminary_fallback["sql"]
+        if not remaining or self.load_model is None:
             return {"tool": "submit", "sql": fallback}
 
-        schema = next((event for event in history if event["tool"] == "schema"), None)
         if schema is None:
-            return {"tool": "schema"}
+            return {"tool": "schema"} if remaining > 1 else {"tool": "submit", "sql": fallback}
 
         tried = {sql_key(event["sql"]) for event in checks}
-        while self.model_attempts < MODEL_ATTEMPTS:
+        while self.model_attempts < self.model_attempt_limit:
             self.model_attempts += 1
-            messages = model_messages(observation, schema["observation"], checks, self.rejected)
-            output = self.model.generate(observation["task"]["id"], self.model_attempts, messages)
+            messages = self.build_messages(
+                observation, schema["observation"], checks, self.rejection, self.model_attempts
+            )
+            output = self.load_model().generate(observation["task"]["id"], self.model_attempts, messages)
             candidate = extract_sql(output)
-            key = sql_key(candidate)
-            if key is not None and key not in tried:
+            try:
+                query = validate_sql(candidate)
+            except ValueError as error:
+                self.rejection = f"Output must be one valid SQLite SELECT query. {error}"
+                continue
+            key = query.sql(dialect="sqlite", comments=False)
+            self.rejection = (
+                "That query has already been checked. Make a different repair."
+                if key in tried else schema_error(query, schema["observation"])
+            )
+            if self.rejection is None:
                 return {"tool": "check", "sql": candidate}
-            self.rejected.append(output[:500])
+
+        if self.preliminary_fallback is not None:
+            return {"tool": "submit", "sql": fallback}
 
         hint_index = next((index for index, event in enumerate(history)
                            if event["tool"] == "repair_hint"), None)
@@ -109,3 +167,24 @@ class RepairAgent:
                 if key is not None and key not in tried:
                     return {"tool": "check", "sql": candidate}
         return {"tool": "submit", "sql": fallback}
+
+    def review_name(self, observation, action, checks, schema):
+        remaining = observation["remaining"]
+        if not remaining or not any(
+            event["sql"] == action["sql"] and event["observation"]["matches_example"] for event in checks
+        ):
+            return action
+        query = validate_sql(action["sql"])
+        position = name_projection(query, observation["task"]["question"], observation["example"]["columns"])
+        if position is None:
+            return action
+        if schema is None:
+            return {"tool": "schema"} if remaining > 1 else action
+        revised = repair_name_projection(query, position, schema["observation"])
+        if revised is None:
+            return action
+        sql = revised.sql(dialect="sqlite", comments=False)
+        if sql_key(sql) is None or sql in {sql_key(event["sql"]) for event in checks}:
+            return action
+        self.name_review_fallback = action
+        return {"tool": "check", "sql": sql}

@@ -6,17 +6,21 @@ from time import perf_counter
 
 
 @lru_cache(maxsize=1)
-def load_model():
-    return LocalModel()
+def load_model(checkpoint=None):
+    return LocalModel(checkpoint)
 
 
 class LocalModel:
-    def __init__(self):
+    def __init__(self, checkpoint=None):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         config_path = Path(__file__).resolve().parents[1] / "model.json"
+        if checkpoint is not None:
+            config_path = Path(checkpoint)
         self.config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not 1 <= self.config["max_new_tokens"] <= 2048:
+            raise ValueError("max_new_tokens must be between 1 and 2048")
         model_dir = Path(os.environ["MP3_BASE_MODEL"]).resolve(strict=True)
         torch.set_num_threads(self.config["cpu_threads"])
         torch.set_num_interop_threads(1)
@@ -30,6 +34,8 @@ class LocalModel:
         count = sum(parameter.numel() for parameter in self.model.parameters())
         if count > 1_000_000_000:
             raise ValueError(f"Model exceeds the course parameter limit: {count}")
+        if "parameters" in self.config and count != self.config["parameters"]:
+            raise ValueError(f"Unexpected model parameter count: {count}")
         if self.config["quantization"] == "dynamic_int8_fbgemm":
             torch.backends.quantized.engine = "fbgemm"
             self.model = torch.ao.quantization.quantize_dynamic(
