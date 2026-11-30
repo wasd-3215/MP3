@@ -36,6 +36,20 @@ class LocalModel:
             raise ValueError(f"Model exceeds the course parameter limit: {count}")
         if "parameters" in self.config and count != self.config["parameters"]:
             raise ValueError(f"Unexpected model parameter count: {count}")
+        adapter_identity = None
+        if self.config.get("adapter"):
+            import hashlib
+            from peft import PeftModel
+
+            adapter_dir = Path(os.environ["MP3_ADAPTER_DIR"]).resolve(strict=True)
+            weights = adapter_dir / "adapter_model.safetensors"
+            adapter_identity = hashlib.sha256(weights.read_bytes()).hexdigest()
+            self.model = PeftModel.from_pretrained(
+                self.model, adapter_dir, is_trainable=False, local_files_only=True,
+            ).eval()
+            count = sum(parameter.numel() for parameter in self.model.parameters())
+            if count > 1_000_000_000:
+                raise ValueError(f"Model including adapter exceeds parameter limit: {count}")
         if self.config["quantization"] == "dynamic_int8_fbgemm":
             torch.backends.quantized.engine = "fbgemm"
             self.model = torch.ao.quantization.quantize_dynamic(
@@ -45,7 +59,7 @@ class LocalModel:
             "repository": self.config["repository"],
             "revision": self.config["revision"],
             "parameters": count,
-            "adapter": None,
+            "adapter": adapter_identity,
             "dtype": self.config["dtype"],
             "quantization": self.config["quantization"],
         }
